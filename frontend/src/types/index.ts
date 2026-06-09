@@ -1,3 +1,5 @@
+export type Role = "admin" | "user";
+
 export type WorkflowStatus =
   | "initialized"
   | "retrieved"
@@ -9,6 +11,12 @@ export type WorkflowStatus =
   | "rejected"
   | "exported"
   | "failed";
+
+export interface LoginResponse {
+  user_id: string;
+  username: string;
+  role: Role;
+}
 
 export interface PlaceholderField {
   name: string;
@@ -38,6 +46,13 @@ export interface ClauseRecord {
   order_index: number;
 }
 
+export interface GenerateContractRequest {
+  document_type_id?: string;
+  form_data: Record<string, unknown>;
+  requirements_text?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface GenerateContractResponse {
   job_id: string;
   status: WorkflowStatus;
@@ -64,6 +79,8 @@ export interface JobStatusResponse {
   placeholders_filled: Record<string, unknown>;
   placeholders_missing: string[];
   reviewer_notes?: string;
+  created_at?: string;
+  updated_at?: string;
   error?: string;
 }
 
@@ -71,4 +88,25 @@ export interface DynamicSchemaResponse {
   document_type_id: string;
   display_name: string;
   fields: PlaceholderField[];
+}
+
+export interface AdminReview {
+  review_id: string;
+  job_id: string;
+  requirement_text: string;
+  edited_clause?: string | null;
+  decision?: string | null;
+  status: "pending" | "pending_review" | "approved" | "rejected" | string;
+  submitted_by?: string | null;
+  reviewed_by?: string | null;
+  created_at?: string | null;
+}
+
+export interface ApprovedPolicy {
+  policy_id: string;
+  requirement_text: string;
+  approved_clause: string;
+  category?: string;
+  approved_by?: string;
+  approved_at?: string;
 }

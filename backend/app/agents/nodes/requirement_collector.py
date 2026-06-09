@@ -12,6 +12,10 @@ logger = get_logger(__name__)
 def requirement_collector_node(state: ContractWorkflowState) -> ContractWorkflowState:
     job_id = state.get("job_id", "")
     requirements_text = state.get("requirements_text", "") or ""
+    logger.info(
+        "DEBUG_REQUIREMENTS",
+        requirements_text=requirements_text,
+    )
     form_data = state.get("form_data", {}) or {}
     basic_details = state.get("basic_details", {}) or form_data.get("basic_details", {}) or {}
 

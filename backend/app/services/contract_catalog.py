@@ -61,6 +61,8 @@ DEFAULT_CONTRACT_CATALOG: dict[str, Any] = {
         {"id": "injunctive_relief", "label": "Injunctive Relief", "keywords": ["injunction", "injunctive", "equitable relief", "irreparable harm"]},
         {"id": "limitation_of_liability", "label": "Limitation of Liability", "keywords": ["limitation of liability", "liability cap", "indirect damages", "consequential damages"]},
         {"id": "data_retention", "label": "Data Retention", "keywords": ["data retention", "retain data", "retention period", "delete data", "erase data"]},
+        {"id": "employee_benefits", "label": "Employee Benefits", "keywords": ["food allowance", "meal benefit", "meal allowance", "lunch coupon", "lunch coupons", "canteen benefit", "employee benefit"]},
+        {"id": "reimbursement", "label": "Reimbursement", "keywords": ["internet reimbursement", "broadband reimbursement", "connectivity allowance", "home internet expense", "remote work internet", "expense reimbursement", "reimburse broadband"]},
     ],
 }
 

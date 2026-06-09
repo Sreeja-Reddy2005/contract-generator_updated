@@ -9,17 +9,20 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(
-  path: string,
-  token: string | null,
-  options: RequestInit = {},
-): Promise<T> {
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (typeof window === "undefined") return headers;
+  const userId = localStorage.getItem("user_id");
+  if (userId) headers.Authorization = `Bearer ${userId}`;
+  return headers;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
+    ...authHeaders(),
     ...(options.headers as Record<string, string>),
   };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
+
   if (!(options.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
   }
@@ -36,97 +39,90 @@ async function request<T>(
           : "Request failed";
     throw new ApiError(message, res.status);
   }
+
+  if (res.status === 204) return undefined as T;
   return res.json();
 }
 
 export const api = {
-  health: (token: string | null) =>
-    request<{ status: string; vector_store_ready: boolean }>("/health", token),
+  login: (body: { username: string; password: string }) =>
+    request<import("@/types").LoginResponse>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
-  listDocumentTypes: (token: string | null) =>
+  listDocumentTypes: () =>
     request<{ document_types: import("@/types").DocumentTypeMetadata[]; total: number }>(
       "/documents/types",
-      token,
     ),
 
-  getSchema: (token: string | null, documentTypeId: string) =>
-    request<import("@/types").DynamicSchemaResponse>(
-      `/documents/types/${documentTypeId}/schema`,
-      token,
-    ),
-
-  ingest: (token: string | null, formData: FormData) =>
+  ingest: (_token: string | null, formData: FormData) =>
     request<{
       document_type_id: string;
       clauses_extracted: number;
       placeholders_detected: string[];
       message: string;
-    }>("/ingest", token, { method: "POST", body: formData }),
+    }>("/ingest", { method: "POST", body: formData }),
 
-  getCatalog: (token: string | null) =>
-    request<{
-      categories: { id: string; label: string }[];
-      intents: { id: string; label: string }[];
-      party_roles: string[];
-      requirement_topics: { id: string; label: string }[];
-    }>("/catalog", token),
+  getTemplates: (_token?: string | null) =>
+    request<{ templates: { id: string; label: string }[] }>("/catalog/templates"),
 
-  getTemplates: (token: string | null) =>
-    request<{ templates: { id: string; label: string }[] }>("/catalog/templates", token),
-
-  matchTemplate: (
-    token: string | null,
-    body: { category?: string; intent?: string; contract_name?: string },
-  ) =>
-    request<{
-      best_match: { document_type_id: string; display_name: string; match_score: number } | null;
-      alternatives: { document_type_id: string; display_name: string }[];
-    }>("/catalog/match-template", token, { method: "POST", body: JSON.stringify(body) }),
-
-  getPartyRoles: (token: string | null, category?: string) =>
-    request<{ party_a_roles: string[]; party_b_roles: string[] }>(
-      `/catalog/party-roles${category ? `?category=${encodeURIComponent(category)}` : ""}`,
-      token,
+  getSchema: (documentTypeId: string) =>
+    request<import("@/types").DynamicSchemaResponse>(
+      `/documents/types/${encodeURIComponent(documentTypeId)}/schema`,
     ),
 
-  generate: (
-    token: string | null,
-    body: {
-      document_type_id?: string;
-      basic_details?: unknown;
-      form_data: Record<string, unknown>;
-      requirements_text?: string;
-    },
-  ) =>
-    request<import("@/types").GenerateContractResponse>("/contracts/generate", token, {
+  generate: (body: import("@/types").GenerateContractRequest) =>
+    request<import("@/types").GenerateContractResponse>("/contracts/generate", {
       method: "POST",
       body: JSON.stringify(body),
     }),
 
-  getJob: (token: string | null, jobId: string) =>
-    request<import("@/types").JobStatusResponse>(`/contracts/jobs/${jobId}`, token),
+  getJob: (jobId: string) =>
+    request<import("@/types").JobStatusResponse>(
+      `/contracts/jobs/${encodeURIComponent(jobId)}`,
+    ),
 
-  review: (
-    token: string | null,
-    body: { job_id: string; approved: boolean; edited_text?: string; reviewer_notes?: string },
-  ) =>
-    request<{
-      job_id: string;
-      status: string;
-      message: string;
-      downloads: { format: string; download_url: string; filename: string }[];
-      validation_report?: Record<string, unknown>;
-    }>("/contracts/review", token, {
+  listAdminReviews: () =>
+    request<import("@/types").AdminReview[]>("/admin/reviews"),
+
+  approveReview: (reviewId: string, editedClause: string) =>
+    request<{ message: string }>(`/admin/reviews/${encodeURIComponent(reviewId)}/approve`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ edited_clause: editedClause }),
     }),
 
-  export: (token: string | null, body: { job_id: string; format: string }) =>
-    request<{ download_url: string; filename: string }>("/contracts/export", token, {
+  rejectReview: (reviewId: string) =>
+    request<{ message: string }>(`/admin/reviews/${encodeURIComponent(reviewId)}/reject`, {
       method: "POST",
-      body: JSON.stringify(body),
     }),
 
-  downloadUrl: (jobId: string, format?: string) =>
-    `${API_BASE}/contracts/download/${jobId}${format ? `?format=${encodeURIComponent(format)}` : ""}`,
+  convertReviewToPolicy: (reviewId: string) =>
+    request<{ message: string }>(
+      `/admin/reviews/${encodeURIComponent(reviewId)}/convert-policy`,
+      { method: "POST" },
+    ),
+
+  listApprovedPolicies: async () => {
+    const reviews = await request<import("@/types").AdminReview[]>("/admin/reviews");
+    return reviews
+      .filter((review) => review.status === "approved" || review.decision === "convert_to_policy")
+      .map((review) => ({
+        policy_id: review.review_id,
+        requirement_text: review.requirement_text,
+        approved_clause: review.edited_clause || review.requirement_text,
+        category: "human_review",
+        approved_by: review.reviewed_by || "admin",
+        approved_at: review.created_at || undefined,
+      }));
+  },
+
+  export: (body: { job_id: string; format: string }) =>
+    request<{ job_id: string; format: string; download_url: string; filename: string }>(
+      "/contracts/export",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  downloadUrl: (jobId: string, format = "docx") =>
+    `${API_BASE}/contracts/download/${encodeURIComponent(jobId)}?format=${encodeURIComponent(format)}`,
 };

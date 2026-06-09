@@ -7,7 +7,10 @@ from typing import Any
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = REPO_ROOT / "backend" / "data"
 
 
@@ -23,6 +26,8 @@ class Settings(BaseSettings):
     debug: bool = False
     api_prefix: str = "/api/v1"
 
+    postgres_url: str = ""
+
     # Paths
     data_dir: Path = DEFAULT_DATA_DIR
     vector_store_dir: Path | None = None
@@ -32,6 +37,7 @@ class Settings(BaseSettings):
 
     # OpenAI
     openai_api_key: str = ""
+    gemini_api_key: str = ""
     openai_model: str = "gpt-4o"
     # Chat LLM provider: openai | groq
     llm_provider: str = "openai"
@@ -41,14 +47,17 @@ class Settings(BaseSettings):
     groq_model: str = "llama-3.1-8b-instant"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
-    # openai | local | auto (auto uses OpenAI if key set, falls back on quota errors)
+    # openai | gemini | local | auto (auto uses OpenAI, then Gemini, then local)
     embedding_provider: str = "auto"
     local_embedding_dimensions: int = 384
+    gemini_embedding_batch_size: int = 75
+    gemini_embedding_timeout_seconds: float = 30.0
+    gemini_embedding_retries: int = 2
 
     # Retrieval
     retrieval_top_k: int = 20
     similarity_threshold: float = 0.65
-    clause_match_threshold: float = 0.78
+    clause_match_threshold: float = 0.65
     policy_match_threshold: float = 0.08
     duplicate_block_threshold: float = 0.92
 
@@ -63,6 +72,12 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
 
     def model_post_init(self, __context: Any) -> None:
+        if not self.data_dir.is_absolute():
+            self.data_dir = BACKEND_ROOT / self.data_dir
+        for field_name in ("vector_store_dir", "uploads_dir", "exports_dir", "metadata_dir"):
+            value = getattr(self, field_name)
+            if value is not None and not value.is_absolute():
+                setattr(self, field_name, BACKEND_ROOT / value)
         base = self.data_dir
         if self.vector_store_dir is None:
             self.vector_store_dir = base / "vector_store"

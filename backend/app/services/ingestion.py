@@ -13,6 +13,9 @@ from app.services.metadata_store import get_metadata_store
 from app.services.placeholder_engine import build_schema_from_placeholders, detect_placeholders
 from app.services.vector_store import get_vector_store
 
+from app.db.database import SessionLocal
+from app.db.models import Clause
+
 logger = get_logger(__name__)
 
 
@@ -86,6 +89,27 @@ class IngestionService:
             "document_role": "template",
             **metadata,
         })
+        db = SessionLocal()
+
+        try:
+            for i, clause in enumerate(clauses):
+
+                record = Clause(
+                    clause_id=str(uuid4()),
+                    document_type_id=doc_id,
+                    section_title=clause.get("section_title"),
+                    content=clause.get("content"),
+                    placeholders=clause.get("placeholders", []),
+                    order_index=i,
+                    metadata_json=clause.get("metadata", {}),
+                )
+
+                db.add(record)
+
+            db.commit()
+
+        finally:
+            db.close()
 
         field_metadata = dict(metadata)
         field_overrides = dict(field_metadata.get("field_overrides", {}))
@@ -192,6 +216,27 @@ class IngestionService:
             "document_role": "policy",
             **metadata,
         })
+        db = SessionLocal()
+
+        try:
+            for i, clause in enumerate(clauses):
+
+                record = Clause(
+                    clause_id=str(uuid4()),
+                    document_type_id=doc_id,
+                    section_title=clause.get("section_title"),
+                    content=clause.get("content"),
+                    placeholders=clause.get("placeholders", []),
+                    order_index=i,
+                    metadata_json=clause.get("metadata", {}),
+                )
+
+                db.add(record)
+
+            db.commit()
+
+        finally:
+            db.close()
 
         fields = build_schema_from_placeholders(sorted(all_placeholders), metadata)
         doc_meta = DocumentTypeMetadata(

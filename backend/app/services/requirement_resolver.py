@@ -5,10 +5,21 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from uuid import uuid4
+
+from app.db.database import SessionLocal
+from app.db.models import (
+    HumanReviewQueue,
+    ApprovedPolicy,
+)
+
 from app.core.logging_config import get_logger
 from app.models.schemas import ClauseRecord
 from app.services.clause_materializer import patch_template_clause_values
 from app.services.document_graph import (
+    infer_policy_topic,
+    infer_section_topic,
+    is_policy_topic_allowed,
     match_agreement_clause,
     policy_registry_status,
     tokenize_legal_text,
@@ -19,6 +30,12 @@ from app.services.placeholder_engine import fill_placeholders
 from app.services.vector_store import get_vector_store
 from app.core.config import get_settings
 from app.services.template_engine import remove_duplicate_execution_blocks
+from app.services.semantic_taxonomy import (
+    detect_topics_keyword,
+    keyword_score as taxonomy_keyword_score,
+    normalize_topic,
+    placement_topics_for,
+)
 
 logger = get_logger(__name__)
 
@@ -68,6 +85,10 @@ def _evidence(
     review_reason: str | None = None,
     conflicting_clause: str | None = None,
     contradiction_reason: str | None = None,
+    semantic_score: float | None = None,
+    keyword_score: float | None = None,
+    combined_score: float | None = None,
+    patch_validation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resolved_decision = decision or {
         ("template", "patched"): PATCH_EXISTING_CLAUSE,
@@ -94,6 +115,9 @@ def _evidence(
         "matched_clause_id": matched_clause_id or clause_id,
         "matched_section": matched_section or contract_section,
         "similarity_score": similarity_score,
+        "semantic_score": semantic_score if semantic_score is not None else similarity_score,
+        "keyword_score": keyword_score if keyword_score is not None else 0.0,
+        "combined_score": combined_score if combined_score is not None else similarity_score,
         "score": similarity_score,
         "contract_section": contract_section,
         "action": action,
@@ -106,6 +130,8 @@ def _evidence(
         "review_reason": review_reason or reason,
         "conflicting_clause": conflicting_clause,
         "contradiction_reason": contradiction_reason,
+        "patch_validation": patch_validation,
+        "patch_applied": bool(patch_validation.get("patch_applied")) if patch_validation else None,
         "rejected_candidates": rejected_candidates or [],
         "requires_review": resolved_decision in {HUMAN_REVIEW, CONTRADICTION_REVIEW},
     }
@@ -116,16 +142,30 @@ def _requirements(collected: dict[str, Any], requirements_text: str | None) -> l
     items: list[str] = []
     for hint in collected.get("structured_hints", []) or []:
         detail = str(hint.get("detail") or "").strip()
-        if detail and detail.lower() not in seen:
+        if detail and not _is_absence_statement(detail) and detail.lower() not in seen:
             seen.add(detail.lower())
             items.append(detail)
     if not items and requirements_text:
         for part in requirements_text.replace("\n", ".").split("."):
             detail = part.strip(" ;")
-            if detail and detail.lower() not in seen:
+            if detail and not _is_absence_statement(detail) and detail.lower() not in seen:
                 seen.add(detail.lower())
                 items.append(detail)
     return items
+
+
+def _is_absence_statement(text: str) -> bool:
+    lowered = text.lower().strip()
+    patterns = (
+        r"^no\s+specific\b",
+        r"^not\s+specified\b",
+        r"^none\s+(?:specified|provided|mentioned)\b",
+        r"\bnot\s+mentioned\b",
+        r"\bno\s+(?:requirement|requirements|policy|schedule|details?)\s+(?:mentioned|specified|provided)\b",
+        r"\bmissing\b",
+        r"\babsent\b",
+    )
+    return any(re.search(pattern, lowered) for pattern in patterns)
 
 
 def _requirement_id(index: int) -> str:
@@ -238,6 +278,18 @@ def _coverage_report(requirements: list[str], evidence: list[dict[str, Any]]) ->
     contradictions = [item for item in evidence if item.get("decision") == CONTRADICTION_REVIEW]
     total = len(requirements)
     counted = len(resolved) + len(human_review) + len(contradictions)
+    coverage_items = [
+        {
+            "requirement_text": item.get("requirement_text") or item.get("requirement"),
+            "requirement": item.get("requirement_text") or item.get("requirement"),
+            "resolution_status": item.get("decision"),
+            "status": item.get("decision"),
+            "matched_clause_id": item.get("matched_clause_id"),
+            "matched_policy_id": item.get("matched_clause_id") if item.get("resolution_type") == "policy" else None,
+            "confidence_score": item.get("combined_score", item.get("similarity_score", 0.0)),
+        }
+        for item in evidence
+    ]
     return {
         "passed": not missing and not invalid and counted == total,
         "total_requirements": total,
@@ -250,6 +302,7 @@ def _coverage_report(requirements: list[str], evidence: list[dict[str, Any]]) ->
         "contradiction_requirements": contradictions,
         "missing_requirements": missing,
         "invalid_requirements": invalid,
+        "coverage_items": coverage_items,
     }
 
 
@@ -274,6 +327,7 @@ def _rank_policy_candidates(
     threshold = threshold if threshold is not None else getattr(settings, "policy_match_threshold", settings.similarity_threshold)
     vector_store = get_vector_store()
     document_ids = policy_document_type_ids or sorted({clause.document_type_id for clause in policy_clauses})
+    requirement_topics = _requirement_topics(requirement)
     semantic_query = f"{requirement} {' '.join(tokenize_legal_text(requirement))}"
     hits = vector_store.search(
         semantic_query,
@@ -292,7 +346,21 @@ def _rank_policy_candidates(
         if _is_policy_heading(clause):
             continue
         rerank = _policy_rerank_features(requirement, clause, float(score))
-        similarity_score = rerank["combined_score"] if rerank["material_overlap"] else min(float(score), 0.05)
+        policy_topics = rerank.get("policy_topics", [])
+
+        if requirement_topics and policy_topics:
+            if not set(requirement_topics).intersection(set(policy_topics)):
+                continue
+        similarity_score = float(rerank["combined_score"])
+        logger.info(
+            "policy_match",
+            requirement=requirement,
+            clause_id=clause.clause_id,
+            score=similarity_score,
+            material_overlap=rerank["material_overlap"],
+            requirement_topics=requirement_topics,
+            policy_topics=policy_topics,
+        )
         scored.append(
             {
                 "clause": by_id[clause.clause_id],
@@ -301,8 +369,15 @@ def _rank_policy_candidates(
                 "source_clause": clause.content,
                 "matched_section": _section_name(clause),
                 "similarity_score": round(similarity_score, 4),
+                "semantic_score": round(float(score), 4),
+                "keyword_score": round(float(rerank.get("keyword_score", 0.0)), 4),
+                "combined_score": round(similarity_score, 4),
                 "faiss_score": round(float(score), 4),
+                "lexical_score": round(float(rerank.get("important_score", 0.0)), 4),
+                "final_score": round(similarity_score, 4),
                 "material_overlap": bool(rerank["material_overlap"]),
+                "requirement_topics": requirement_topics,
+                "policy_topics": rerank.get("policy_topics", []),
             }
         )
     for clause in policy_clauses:
@@ -316,17 +391,56 @@ def _rank_policy_candidates(
                 "source_clause": clause.content,
                 "matched_section": _section_name(clause),
                 "similarity_score": 0.0,
+                "semantic_score": 0.0,
+                "keyword_score": 0.0,
+                "combined_score": 0.0,
                 "faiss_score": 0.0,
+                "lexical_score": 0.0,
+                "final_score": 0.0,
                 "material_overlap": False,
+                "requirement_topics": requirement_topics,
+                "policy_topics": _policy_topics(clause),
             }
         )
     scored.sort(key=lambda item: item["similarity_score"], reverse=True)
+    semantic_floor = float(threshold)
+
+    def eligible_reason(item):
+        similarity = float(item["similarity_score"])
+
+        if similarity < semantic_floor:
+            return None
+
+        if similarity >= 0.55:
+            return "approved_policy_match"
+
+        return None
+
     eligible = [
-        item
+        {**item, "selection_reason": reason}
         for item in scored
-        if item["similarity_score"] >= threshold and item.get("material_overlap", False)
+        if (reason := eligible_reason(item))
     ]
     selected = eligible[0] if eligible else None
+    for item in scored[:25]:
+        selected_yes = bool(selected and item["clause_id"] == selected["clause_id"])
+        reason = selected.get("selection_reason") if selected_yes else eligible_reason(item)
+        logger.info(
+            "policy_candidate_ranked",
+            requirement=requirement,
+            policy_clause_id=item["clause_id"],
+            policy_title=item["matched_section"],
+            similarity_score=item["similarity_score"],
+            lexical_score=item.get("lexical_score", 0.0),
+            keyword_score=item.get("keyword_score", 0.0),
+            combined_score=item.get("combined_score", item["similarity_score"]),
+            material_overlap=item.get("material_overlap", False),
+            final_score=item.get("final_score", item["similarity_score"]),
+            threshold=threshold,
+            semantic_floor=semantic_floor,
+            selected=selected_yes,
+            decision_reason=reason or "below_similarity_threshold",
+        )
     rejected: list[dict[str, Any]] = [
         {
             "clause_id": item["clause_id"],
@@ -334,11 +448,16 @@ def _rank_policy_candidates(
             "selected_clause": item["source_clause"],
             "matched_section": item["matched_section"],
             "similarity_score": item["similarity_score"],
+            "semantic_score": item.get("semantic_score", item["similarity_score"]),
+            "keyword_score": item.get("keyword_score", 0.0),
+            "combined_score": item.get("combined_score", item["similarity_score"]),
             "faiss_score": item.get("faiss_score", item["similarity_score"]),
+            "lexical_score": item.get("lexical_score", 0.0),
+            "material_overlap": item.get("material_overlap", False),
             "rejection_reason": (
                 "lower_similarity_than_selected"
-                if selected and item["similarity_score"] >= threshold and item.get("material_overlap", False)
-                else "no_material_policy_concept_overlap"
+                if selected and eligible_reason(item)
+                else "semantic_similarity_below_floor"
                 if item["similarity_score"] >= threshold and not item.get("material_overlap", False)
                 else "below_similarity_threshold"
             ),
@@ -350,6 +469,7 @@ def _rank_policy_candidates(
         "selected": selected,
         "rejected_candidates": rejected,
         "threshold": threshold,
+        "semantic_floor": semantic_floor,
     }
 
 
@@ -358,7 +478,7 @@ def _policy_rerank_features(requirement: str, clause: ClauseRecord, faiss_score:
     requirement_tokens = set(tokenize_legal_text(requirement))
     clause_tokens = set(tokenize_legal_text(" ".join([_section_name(clause), clause.section_title or "", clause.content])))
     if not requirement_tokens or not clause_tokens:
-        return {"material_overlap": False, "combined_score": faiss_score}
+        return {"material_overlap": False, "combined_score": faiss_score, "keyword_score": 0.0}
 
     common_legal_words = {
         "shall",
@@ -378,6 +498,15 @@ def _policy_rerank_features(requirement: str, clause: ClauseRecord, faiss_score:
     important_overlap = overlap - common_legal_words
     important_score = len(important_overlap) / max(len(requirement_tokens - common_legal_words), 1)
     material_overlap = bool(important_overlap)
+    requirement_topics = _requirement_topics(requirement)
+    policy_topics = _policy_topics(clause)
+    topic_overlap = set(requirement_topics) & set(policy_topics)
+    topic_score = len(topic_overlap) / max(len(set(requirement_topics)), 1) if requirement_topics else 0.0
+    taxonomy_score = max(
+        [taxonomy_keyword_score(" ".join([_section_name(clause), clause.section_title or "", clause.content]), topic) for topic in requirement_topics]
+        or [0.0]
+    )
+    keyword_score = max(important_score, topic_score, taxonomy_score)
 
     # Preserve value/obligation semantics when FAISS returns several clauses from the same policy area.
     concept_pairs = (
@@ -400,9 +529,33 @@ def _policy_rerank_features(requirement: str, clause: ClauseRecord, faiss_score:
         "concept_overlap": concept_overlap,
         "important_overlap": sorted(important_overlap),
         "important_score": important_score,
+        "keyword_score": keyword_score,
+        "requirement_topics": requirement_topics,
+        "policy_topics": policy_topics,
+        "topic_overlap": sorted(topic_overlap),
         "pair_bonus": pair_bonus,
-        "combined_score": min(faiss_score + (concept_overlap * 0.25) + (important_score * 0.35) + pair_bonus, 1.0),
+        "combined_score": min(
+            (faiss_score * 0.60)
+            + (concept_overlap * 0.15)
+            + (keyword_score * 0.25)
+            + pair_bonus,
+            1.0,
+        ),
     }
+
+
+def _requirement_topics(requirement: str) -> list[str]:
+    return sorted(set(normalize_topic(topic) for topic in detect_topics_keyword(requirement)))
+
+
+def _policy_topics(clause: ClauseRecord) -> list[str]:
+    metadata = clause.metadata or {}
+    topics: list[Any] = []
+    topics.extend(metadata.get("topic_tags", []) or [])
+    topics.extend(metadata.get("activation_topics", []) or [])
+    topics.append(metadata.get("placement_topic") or "")
+    topics.append(infer_policy_topic(" ".join([_section_name(clause), clause.section_title or "", clause.content])))
+    return sorted(set(normalize_topic(str(topic)) for topic in topics if str(topic).strip()))
 
 
 def _is_policy_heading(clause: ClauseRecord) -> bool:
@@ -449,6 +602,13 @@ def _find_section_target(
     requirement: str,
 ) -> dict[str, Any]:
     policy_section = _section_name(policy_clause)
+    policy_topics = _policy_topics(policy_clause)
+    inferred_policy_topic = normalize_topic(infer_policy_topic(" ".join([policy_section, policy_clause.section_title or "", policy_clause.content])))
+    policy_topic = inferred_policy_topic if inferred_policy_topic in policy_topics else (policy_topics[0] if policy_topics else inferred_policy_topic)
+    requirement_topics = _requirement_topics(requirement)
+    placement_topics = set(placement_topics_for(policy_topic))
+    for topic in requirement_topics:
+        placement_topics.update(placement_topics_for(topic))
     policy_text = " ".join([policy_section, policy_clause.section_title or "", policy_clause.content, requirement])
     embedder = get_embedding_service()
     policy_embedding = embedder.embed_query(policy_text)
@@ -458,6 +618,14 @@ def _find_section_target(
     best: tuple[float, ClauseRecord, str] | None = None
     for clause in template_clauses:
         if clause.metadata.get("source_document") == "policy" or clause.metadata.get("document_role") == "policy":
+            continue
+        section_topic = normalize_topic(
+            str(
+                clause.metadata.get("placement_topic")
+                or infer_section_topic(" ".join([_section_name(clause), clause.section_title or "", clause.content]))
+            )
+        )
+        if placement_topics and section_topic not in placement_topics and not is_policy_topic_allowed(policy_topic, section_topic):
             continue
         section_text = " ".join([_section_name(clause), clause.section_title or "", clause.content])
         section_embedding = embedder.embed_query(section_text)
@@ -470,6 +638,10 @@ def _find_section_target(
         section_norm = sum(b * b for b in section_embedding) ** 0.5
         semantic = cosine / (policy_norm * section_norm) if policy_norm and section_norm else 0.0
         score = max(semantic, (semantic * 0.7) + (overlap * 0.2) + (section_name_overlap * 0.1))
+        if section_topic in placement_topics:
+            score += 0.15
+        if is_policy_topic_allowed(policy_topic, section_topic):
+            score += 0.10
         if best is None or score > best[0]:
             best = (score, clause, section_text)
 
@@ -479,6 +651,8 @@ def _find_section_target(
             "target_clause_id": None,
             "target_section_title": None,
             "matched_section": policy_section,
+            "policy_topic": policy_topic,
+            "placement_topics": sorted(placement_topics),
             "section_match_score": round(best[0], 4) if best else 0.0,
             "placement_valid": False,
             "reason": "target section not found",
@@ -487,6 +661,8 @@ def _find_section_target(
         "target_clause_id": best[1].clause_id,
         "target_section_title": best[1].section_title or _section_name(best[1]),
         "matched_section": policy_section,
+        "policy_topic": policy_topic,
+        "placement_topics": sorted(placement_topics),
         "section_match_score": round(best[0], 4),
         "placement_valid": True,
         "reason": "section metadata matched",
@@ -495,6 +671,7 @@ def _find_section_target(
 
 def resolve_requirements(
     *,
+    job_id: str,
     template_clauses: list[ClauseRecord],
     policy_clauses: list[ClauseRecord],
     form_data: dict[str, Any],
@@ -511,6 +688,7 @@ def resolve_requirements(
     policy_document_type_ids = sorted({clause.document_type_id for clause in policy_clauses})
     inserted_clauses: list[dict[str, Any]] = []
     selected_policy_clauses: dict[str, dict[str, Any]] = {}
+    approved_policy_clauses: list[str] = []
 
     for index, requirement in enumerate(requirements, start=1):
         requirement_id = _requirement_id(index)
@@ -548,6 +726,15 @@ def resolve_requirements(
             continue
 
         template_match = match_agreement_clause(template_clauses, requirement)
+        logger.info(
+            "requirement_resolution_trace",
+            requirement=requirement,
+            stage="template_match",
+            template_match_found=bool(template_match),
+            clause_id=template_match["matched_clause"].clause_id if template_match else None,
+            score=template_match.get("similarity_score") if template_match else 0.0,
+            threshold=template_match.get("threshold") if template_match else None,
+        )
         if template_match:
             clause: ClauseRecord = template_match["matched_clause"]
             patched, patch_report = patch_template_clause_values(clause.content, requirement)
@@ -560,6 +747,38 @@ def resolve_requirements(
                 )
             else:
                 if patch_report.get("changed"):
+                    patch_change = (patch_report.get("changes") or [{}])[0]
+                    patch_validation = {
+                        "patch_target": clause.clause_id,
+                        "old_value": patch_change.get("old"),
+                        "new_value": patch_change.get("new"),
+                        "patch_applied": patched != clause.content and patch_change.get("new") in patched,
+                        "changes": patch_report.get("changes", []),
+                        "method": patch_report.get("method"),
+                    }
+                    if not patch_validation["patch_applied"]:
+                        item = _evidence(
+                            requirement_id=requirement_id,
+                            requirement=requirement,
+                            resolution_type="unresolved",
+                            source_document=_source_name(clause),
+                            source_clause=clause.content,
+                            similarity_score=float(template_match.get("similarity_score") or 0.0),
+                            contract_section="Human Review",
+                            action="unresolved",
+                            clause_id=clause.clause_id,
+                            message="Template patch could not be validated. Human review required.",
+                            selected_clause="",
+                            decision=HUMAN_REVIEW,
+                            selected_template_clause=clause.content,
+                            patch_target=clause.clause_id,
+                            patch_validation=patch_validation,
+                            reason="patch validation failed",
+                            review_reason="patch validation failed",
+                        )
+                        evidence.append(item)
+                        logger.info("requirement_patch_validation_failed", **item)
+                        continue
                     replacements[clause.clause_id] = patched
                     item = _evidence(
                         requirement_id=requirement_id,
@@ -578,6 +797,7 @@ def resolve_requirements(
                         decision=PATCH_EXISTING_CLAUSE,
                         selected_template_clause=clause.content,
                         patch_target=clause.clause_id,
+                        patch_validation=patch_validation,
                     )
                     evidence.append(item)
                     logger.info("requirement_resolved_template", **item)
@@ -590,7 +810,7 @@ def resolve_requirements(
                     source_clause=clause.content,
                     similarity_score=float(template_match.get("similarity_score") or 0.0),
                     contract_section=clause.section_title or "",
-                    action="already_satisfied",
+                    action="inserted",
                     clause_id=clause.clause_id,
                     before_clause=clause.content,
                     after_clause=clause.content,
@@ -610,9 +830,66 @@ def resolve_requirements(
                 requirement,
                 policy_document_type_ids=policy_document_type_ids,
             )
+        logger.info(
+            "requirement_resolution_trace",
+            requirement=requirement,
+            stage="policy_match",
+            policy_match_found=bool(policy_match and policy_match.get("selected")),
+            clause_id=(
+                policy_match["selected"]["clause_id"]
+                if policy_match and policy_match.get("selected")
+                else None
+            ),
+            score=(
+                policy_match["selected"]["similarity_score"]
+                if policy_match and policy_match.get("selected")
+                else 0.0
+            ),
+            threshold=policy_match.get("threshold") if policy_match else None,
+            rejected_count=len(policy_match.get("rejected_candidates", [])) if policy_match else 0,
+        )
         if policy_match and policy_match.get("selected"):
             selected_policy = policy_match["selected"]
             policy_clause: ClauseRecord = selected_policy["clause"]
+            existing_reuse = selected_policy_clauses.get(policy_clause.clause_id)
+            if existing_reuse:
+                existing_reuse["requirements_satisfied"].append(requirement)
+                item = _evidence(
+                    requirement_id=requirement_id,
+                    requirement=requirement,
+                    resolution_type="policy",
+                    source_document=_source_name(policy_clause),
+                    source_clause=policy_clause.content,
+                    similarity_score=float(selected_policy.get("similarity_score") or 0.0),
+                    contract_section=str(existing_reuse.get("target_section") or ""),
+                    action="inserted",
+                    clause_id=policy_clause.clause_id,
+                    target_clause_id=str(existing_reuse.get("target_clause_id") or ""),
+                    before_clause=None,
+                    after_clause=policy_clause.content,
+                    message="Approved policy clause was already inserted for an equivalent requirement.",
+                    selected_clause=policy_clause.content,
+                    rejected_candidates=policy_match.get("rejected_candidates", []),
+                    matched_clause_id=policy_clause.clause_id,
+                    matched_section=_section_name(policy_clause),
+                    status="resolved",
+                    decision=ALREADY_SATISFIED,
+                    selected_policy_clause=policy_clause.content,
+                    insertion_location=str(existing_reuse.get("target_section") or ""),
+                    semantic_score=float(selected_policy.get("semantic_score") or selected_policy.get("faiss_score") or 0.0),
+                    keyword_score=float(selected_policy.get("keyword_score") or 0.0),
+                    combined_score=float(selected_policy.get("combined_score") or selected_policy.get("similarity_score") or 0.0),
+                )
+                evidence.append(item)
+
+
+                logger.info(
+                    "requirement_resolved_policy_reuse",
+                    requirement=requirement,
+                    matched_clause_id=policy_clause.clause_id,
+                    target_clause_id=str(existing_reuse.get("target_clause_id") or ""),
+                )
+                continue
             placement = _find_section_target(
                 template_clauses,
                 policy_clause,
@@ -620,8 +897,20 @@ def resolve_requirements(
             )
             target_clause_id = placement.get("target_clause_id")
             if target_clause_id and placement.get("placement_valid") is not False:
+                    # Reject weak matches
+                if selected_policy["similarity_score"] < 0.60:
+                    continue
+                if policy_clause.metadata.get("source_document") != "policy":
+                    continue
                 reuse = selected_policy_clauses.get(policy_clause.clause_id)
                 if not reuse:
+                    logger.info(
+                        "policy_selected",
+                        requirement=requirement,
+                        clause_id=policy_clause.clause_id,
+                        score=selected_policy["similarity_score"],
+                        target_clause_id=target_clause_id,
+                    )
                     insertions.setdefault(str(target_clause_id), []).append(policy_clause)
                     insertion_counts[str(target_clause_id)] = insertion_counts.get(str(target_clause_id), 0) + 1
                     section_topics.setdefault(str(target_clause_id), set()).add(str(placement.get("matched_section") or "general"))
@@ -667,8 +956,23 @@ def resolve_requirements(
                     decision=decision,
                     selected_policy_clause=policy_clause.content,
                     insertion_location=str(placement.get("target_section_title") or ""),
+                    semantic_score=float(selected_policy.get("semantic_score") or selected_policy.get("faiss_score") or 0.0),
+                    keyword_score=float(selected_policy.get("keyword_score") or 0.0),
+                    combined_score=float(selected_policy.get("combined_score") or selected_policy.get("similarity_score") or 0.0),
                 )
                 evidence.append(item)
+                logger.info(
+                    "requirement_resolution_trace",
+                    requirement=requirement,
+                    stage="draft_insertion",
+                    template_match_found=False,
+                    policy_match_found=True,
+                    inserted_into_draft=True,
+                    clause_id=policy_clause.clause_id,
+                    target_clause_id=str(target_clause_id),
+                    target_section=str(placement.get("target_section_title") or ""),
+                    rejected_reason=None,
+                )
                 logger.info(
                     "requirement_resolved_policy",
                     requirement=requirement,
@@ -700,8 +1004,22 @@ def resolve_requirements(
                 decision=HUMAN_REVIEW,
                 selected_policy_clause=policy_clause.content,
                 review_reason=str(placement.get("reason") or "target section not found"),
+                semantic_score=float(selected_policy.get("semantic_score") or selected_policy.get("faiss_score") or 0.0),
+                keyword_score=float(selected_policy.get("keyword_score") or 0.0),
+                combined_score=float(selected_policy.get("combined_score") or selected_policy.get("similarity_score") or 0.0),
             )
             evidence.append(item)
+            logger.info(
+                "requirement_resolution_trace",
+                requirement=requirement,
+                stage="draft_insertion",
+                template_match_found=False,
+                policy_match_found=True,
+                inserted_into_draft=False,
+                clause_id=policy_clause.clause_id,
+                target_clause_id=str(target_clause_id or ""),
+                rejected_reason=str(placement.get("reason") or "target section not found"),
+            )
             logger.info(
                 "requirement_unresolved",
                 requirement=requirement,
@@ -713,7 +1031,67 @@ def resolve_requirements(
                 insertion="FAILED",
             )
             continue
+        db = SessionLocal()
 
+        try:
+
+            approved_policy = (
+                db.query(ApprovedPolicy)
+                .filter(
+                    ApprovedPolicy.requirement_text.ilike(requirement)
+                )
+                .first()
+            )
+
+        finally:
+            db.close()
+        
+        if approved_policy:
+            print("POLICY REUSED:", requirement)
+            approved_policy_clauses.append(
+            approved_policy.approved_clause
+            )
+            item = _evidence(
+                requirement_id=requirement_id,
+                requirement=requirement,
+                resolution_type="policy",
+                source_document="approved_policy",
+                source_clause=approved_policy.approved_clause,
+                similarity_score=1.0,
+                contract_section="Approved Policy",
+                action="inserted",
+                selected_clause=approved_policy.approved_clause,
+                decision=ALREADY_SATISFIED,
+                selected_policy_clause=approved_policy.approved_clause,
+            )
+
+            evidence.append(item)
+
+            logger.info(
+            "approved_policy_reused",
+            requirement=requirement,
+        )
+
+            continue
+        db = SessionLocal()
+
+        try:
+            print("HUMAN REVIEW CREATED:", requirement)
+
+            review = HumanReviewQueue(
+                review_id=str(uuid4()),
+                job_id=job_id,
+                requirement_text=requirement,
+                status="pending",
+                submitted_by="user",
+            )
+
+            db.add(review)
+            db.commit()
+
+        finally:
+            db.close()
+    
         rejected_candidates = policy_match.get("rejected_candidates", []) if policy_match else []
         item = _evidence(
             requirement_id=requirement_id,
@@ -733,6 +1111,15 @@ def resolve_requirements(
             review_reason="no semantic match found" if not policy_match else "similarity below threshold",
         )
         evidence.append(item)
+        logger.info(
+            "requirement_resolution_trace",
+            requirement=requirement,
+            stage="unresolved",
+            template_match_found=False,
+            policy_match_found=False,
+            inserted_into_draft=False,
+            rejected_reason=item["reason"],
+        )
         logger.info(
             "requirement_unresolved",
             requirement=requirement,
@@ -754,11 +1141,41 @@ def resolve_requirements(
                     policy_text, _, _ = fill_placeholders(policy_clause.content, form_data)
                     sections.append(policy_text)
         return remove_duplicate_execution_blocks("\n\n".join(s for s in sections if s.strip()))
+    
 
-    draft_before_insertion = assemble(include_insertions=False)
+    draft_before_insertion = assemble(
+        include_insertions=False
+    )
+
+    draft_after_insertion = assemble(
+        include_insertions=True
+    )
     draft_after_insertion = assemble(include_insertions=True)
+    if approved_policy_clauses:
+        draft_after_insertion += "\n\n"
+        draft_after_insertion += "ADDITIONAL REQUIREMENTS\n\n"
+
+        for clause in approved_policy_clauses:
+            draft_after_insertion += f"- {clause}\n"
+
     coverage = _coverage_report(requirements, evidence)
     policy_reuse = list(selected_policy_clauses.values())
+    audit_log = [
+        {
+            "requirement": item.get("requirement"),
+            "topic": _requirement_topics(str(item.get("requirement") or "")),
+            "best_template_match": item.get("selected_template_clause"),
+            "best_policy_match": item.get("selected_policy_clause"),
+            "semantic_score": item.get("semantic_score"),
+            "keyword_score": item.get("keyword_score"),
+            "combined_score": item.get("combined_score"),
+            "decision": item.get("decision"),
+            "patch_target": item.get("patch_target"),
+            "patch_applied": item.get("patch_applied"),
+            "final_status": item.get("status"),
+        }
+        for item in evidence
+    ]
 
     report = {
         "requirements": evidence,
@@ -769,6 +1186,8 @@ def resolve_requirements(
         "contradiction_count": coverage["contradiction_count"],
         "total_count": coverage["total_count"],
         "coverage_validation": coverage,
+        "coverage_report": coverage["coverage_items"],
+        "audit_log": audit_log,
         "template_resolved": len([e for e in evidence if e["decision"] == PATCH_EXISTING_CLAUSE]),
         "policy_resolved": len([e for e in evidence if e["decision"] == INSERT_POLICY_CLAUSE]),
         "already_satisfied": len([e for e in evidence if e["decision"] == ALREADY_SATISFIED]),
@@ -785,6 +1204,7 @@ def resolve_requirements(
         "unresolved_requirements": coverage["human_review_requirements"],
         "contradiction_requirements": coverage["contradiction_requirements"],
         "missing_requirements": coverage["missing_requirements"],
+        "approved_policy_clauses": approved_policy_clauses,
     }
     logger.info(
         "requirement_resolution_diff",

@@ -70,3 +70,90 @@ def apply_human_decision(
         "assembly_report": (job.validation_report or {}).get("assembly_report", {}),
         "requires_human_review": False,
     }
+
+def apply_requirement_review(
+    job_id: str,
+    decision: str,
+    requirement_text: str,
+    edited_clause: str | None = None,
+):
+    print("===== APPLY REQUIREMENT REVIEW =====")
+    print("JOB ID:", job_id)
+    print("DECISION:", decision)
+    print("REQUIREMENT:", requirement_text)
+    print("EDITED CLAUSE:", edited_clause)
+
+    store = get_metadata_store()
+
+    job = store.get_job(job_id)
+    print("JOB FOUND:", job is not None)
+
+    if not job:
+        raise ValueError("Job not found")
+
+    draft = job.draft_text or ""
+    print("OLD DRAFT LENGTH:", len(draft))
+
+    clause_text = edited_clause or requirement_text
+
+    if decision == "approve":
+
+        if clause_text not in draft:
+            draft += (
+                "\n\nADDITIONAL APPROVED REQUIREMENTS\n\n"
+                + clause_text
+            )
+
+    elif decision == "reject":
+
+        if clause_text not in draft:
+            draft += (
+                "\n\nADMIN REJECTED REQUIREMENTS\n\n"
+                + clause_text
+            )
+
+    elif decision == "convert_to_policy":
+
+        from uuid import uuid4
+        from app.db.database import SessionLocal
+        from app.db.models import ApprovedPolicy
+
+        db = SessionLocal()
+
+        try:
+            policy = ApprovedPolicy(
+                policy_id=str(uuid4()),
+                requirement_text=requirement_text,
+                approved_clause=clause_text,
+                category="human_review",
+                approved_by="admin"
+            )
+
+            db.add(policy)
+            db.commit()
+
+        finally:
+            db.close()
+
+        if clause_text not in draft:
+            draft += (
+                "\n\nADDITIONAL APPROVED REQUIREMENTS\n\n"
+                + clause_text
+            )
+
+    print("NEW DRAFT LENGTH:", len(draft))
+
+    store.update_job(
+        job_id,
+        draft_text=draft,
+    )
+
+    updated_job = store.get_job(job_id)
+
+    print("JOB UPDATED")
+    print(
+        "UPDATED LENGTH:",
+        len(updated_job.draft_text or "")
+    )
+
+    return draft

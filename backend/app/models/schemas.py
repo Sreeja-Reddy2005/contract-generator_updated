@@ -108,6 +108,10 @@ class GenerateContractRequest(BaseModel):
     document_type_id: str | None = None
     basic_details: BasicDetails | None = None
     form_data: dict[str, Any] = Field(default_factory=dict)
+    requirements: str | None = Field(
+        None,
+        description="Natural language business requirements supplied by the requirements step",
+    )
     requirements_text: str | None = Field(
         None,
         description="Natural language business requirements (e.g. utilities, pet policy, tax)",
@@ -132,12 +136,25 @@ class GenerateContractResponse(BaseModel):
     requires_review: bool = True
 
 
+class RequirementReviewRequest(BaseModel):
+    job_id: str
+
+    decision: str
+    # approve
+    # reject
+    # convert_to_policy
+
+    requirement_text: str | None = None
+    edited_clause: str | None = None
+    reviewer_notes: str | None = None
+
+
+
 class ReviewDecisionRequest(BaseModel):
     job_id: str
     approved: bool
     edited_text: str | None = None
     reviewer_notes: str | None = None
-
 
 class ReviewDecisionResponse(BaseModel):
     job_id: str
@@ -146,7 +163,7 @@ class ReviewDecisionResponse(BaseModel):
     downloads: list[dict[str, str]] = Field(default_factory=list)
     validation_report: dict[str, Any] | None = None
 
-
+    
 class ExportRequest(BaseModel):
     job_id: str
     format: str = "docx"
@@ -195,3 +212,14 @@ class DynamicSchemaResponse(BaseModel):
     document_type_id: str
     display_name: str
     fields: list[PlaceholderField]
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LoginResponse(BaseModel):
+    user_id: str
+    username: str
+    role: str
+

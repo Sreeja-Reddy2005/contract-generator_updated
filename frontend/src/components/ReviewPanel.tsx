@@ -12,6 +12,10 @@ interface Props {
   assemblyReport?: Record<string, unknown>;
   retrievalReport?: Record<string, unknown>;
   draftingPlan?: Record<string, unknown>;
+  onRequirementReview: (
+  decision: string,
+  requirementText: string,
+  editedClause: string ) => void;
   onApprove: (editedText: string, notes: string) => void;
   onReject: (notes: string) => void;
   loading?: boolean;
@@ -38,10 +42,12 @@ export function ReviewPanel({
   draftingPlan,
   onApprove,
   onReject,
+  onRequirementReview,
   loading,
 }: Props) {
   const [editedText, setEditedText] = useState(draftText);
   const [notes, setNotes] = useState("");
+  const [editedClause, setEditedClause] = useState("");
   const retrievalCount =
     typeof retrievalReport?.retrieved_count === "number" ? retrievalReport.retrieved_count : 0;
   const retrievalSource =
@@ -102,9 +108,62 @@ export function ReviewPanel({
           </div>
         )}
         {humanReviewEntries.map((entry, index) => (
-          <div key={`${entry.requirement || "review"}-${index}`} className={styles.alertWarning}>
-            {(entry.message as string) || "No approved policy found. Human review required."}
-            {entry.requirement && ` Requirement: ${entry.requirement}`}
+          <div
+            key={`${entry.requirement || "review"}-${index}`}
+            className={styles.alertWarning}
+          >
+            <div>
+              {(entry.message as string) ||
+                "No approved policy found. Human review required."}
+            </div>
+
+            <div>
+              Requirement:
+              {entry.requirement}
+            </div>
+
+            <textarea
+            value={editedClause}
+            onChange={(e) => setEditedClause(e.target.value)}
+            placeholder="Edit clause text..."
+            rows={3}
+          />
+
+            <button
+            onClick={() =>
+              onRequirementReview(
+                "approve",
+                entry.requirement || "",
+                editedClause
+              )
+            }
+          >
+            Approve
+          </button>
+
+          <button
+            onClick={() =>
+              onRequirementReview(
+                "reject",
+                entry.requirement || "",
+                ""
+              )
+            }
+          >
+            Reject
+          </button>
+
+          <button
+            onClick={() =>
+              onRequirementReview(
+                "convert_to_policy",
+                entry.requirement || "",
+                editedClause
+              )
+            }
+          >
+            Convert To Policy
+          </button>
           </div>
         ))}
       </div>

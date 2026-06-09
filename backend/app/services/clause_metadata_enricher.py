@@ -68,6 +68,7 @@ def build_applies_when_hints(roles: list[str], placeholders: list[str]) -> dict[
 
 
 from app.services.contract_catalog import list_requirement_topics
+from app.services.semantic_taxonomy import clause_activation_metadata, normalize_topic
 
 
 def infer_topic_tags(section_title: str | None, content: str) -> list[str]:
@@ -98,6 +99,11 @@ def enrich_clause(clause: dict[str, Any], doc_metadata: dict[str, Any] | None = 
     meta["clause_type"] = roles[0] if roles else "general"
     meta["placeholder_count"] = len(placeholders)
     meta["topic_tags"] = infer_topic_tags(section_title, content)
+    activation = clause_activation_metadata(f"{section_title or ''} {content}", meta)
+    meta["activation_topics"] = activation["activation_topics"]
+    meta["activation_keywords"] = activation["activation_keywords"]
+    meta["placement_topic"] = normalize_topic(meta.get("placement_topic") or activation["placement_topic"])
+    meta.setdefault("section", section_title or "")
 
     clause["metadata"] = meta
     return clause

@@ -10,6 +10,13 @@ from app.core.config import Settings, get_settings
 from app.core.logging_config import get_logger
 from app.models.schemas import DocumentTypeMetadata, JobStatusResponse, PlaceholderField, WorkflowStatus
 
+
+from app.db.database import SessionLocal
+from app.db.models import DocumentType
+
+from app.db.models import Job
+
+
 logger = get_logger(__name__)
 
 
@@ -29,33 +36,129 @@ class MetadataStore:
         return self.settings.metadata_dir / "jobs" / f"{job_id}.json"
 
     def save_document_type(self, metadata: DocumentTypeMetadata) -> DocumentTypeMetadata:
-        path = self._doc_type_path(metadata.document_type_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        now = _utcnow()
-        if not metadata.created_at:
-            metadata.created_at = now
-        metadata.updated_at = now
-        path.write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
-        logger.info("document_type_saved", document_type_id=metadata.document_type_id)
-        return metadata
 
-    def get_document_type(self, document_type_id: str) -> DocumentTypeMetadata | None:
-        path = self._doc_type_path(document_type_id)
-        if not path.exists():
-            return None
-        return DocumentTypeMetadata.model_validate_json(path.read_text(encoding="utf-8"))
+        db = SessionLocal()
+
+        try:
+            now = _utcnow()
+
+            existing = (
+                db.query(DocumentType)
+                .filter(DocumentType.document_type_id == metadata.document_type_id)
+                .first()
+            )
+
+            if existing:
+                existing.display_name = metadata.display_name
+                existing.description = metadata.description
+                existing.category = metadata.category
+                existing.placeholders = [
+                    p.model_dump() for p in metadata.placeholders
+                ]
+                existing.clause_count = metadata.clause_count
+                existing.metadata_json = metadata.metadata
+                existing.updated_at = now
+
+            else:
+                record = DocumentType(
+                    document_type_id=metadata.document_type_id,
+                    display_name=metadata.display_name,
+                    description=metadata.description,
+                    category=metadata.category,
+                    placeholders=[
+                        p.model_dump() for p in metadata.placeholders
+                    ],
+                    clause_count=metadata.clause_count,
+                    metadata_json=metadata.metadata,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(record)
+
+            db.commit()
+
+            logger.info(
+                "document_type_saved",
+                document_type_id=metadata.document_type_id,
+            )
+
+            return metadata
+
+        finally:
+            db.close()
+
+    def get_document_type(
+    self,
+    document_type_id: str,
+) -> DocumentTypeMetadata | None:
+        db = SessionLocal()
+
+        try:
+            record = (
+                db.query(DocumentType)
+                .filter(
+                    DocumentType.document_type_id
+                    == document_type_id
+                )
+                .first()
+            )
+
+            if not record:
+                return None
+
+            return DocumentTypeMetadata(
+                document_type_id=record.document_type_id,
+                display_name=record.display_name,
+                description=record.description,
+                category=record.category,
+                clause_count=record.clause_count,
+                placeholders=[
+                    PlaceholderField.model_validate(p)
+                    for p in (record.placeholders or [])
+                ],
+                metadata=record.metadata_json or {},
+                created_at=record.created_at,
+                updated_at=record.updated_at,
+            )
+
+        finally:
+            db.close()
+
+
 
     def list_document_types(self) -> list[DocumentTypeMetadata]:
-        base = self.settings.metadata_dir / "document_types"
-        if not base.exists():
-            return []
-        types: list[DocumentTypeMetadata] = []
-        for path in base.glob("*.json"):
-            try:
-                types.append(DocumentTypeMetadata.model_validate_json(path.read_text(encoding="utf-8")))
-            except Exception as exc:
-                logger.warning("document_type_load_failed", path=str(path), error=str(exc))
-        return sorted(types, key=lambda d: d.display_name)
+        db = SessionLocal()
+
+        try:
+            records = db.query(DocumentType).all()
+
+            result = []
+
+            for record in records:
+                result.append(
+                    DocumentTypeMetadata(
+                        document_type_id=record.document_type_id,
+                        display_name=record.display_name,
+                        description=record.description,
+                        category=record.category,
+                        clause_count=record.clause_count,
+                        placeholders=[
+                            PlaceholderField.model_validate(p)
+                            for p in (record.placeholders or [])
+                        ],
+                        metadata=record.metadata_json or {},
+                        created_at=record.created_at,
+                        updated_at=record.updated_at,
+                    )
+                )
+
+            return sorted(
+                result,
+                key=lambda d: d.display_name
+            )
+
+        finally:
+            db.close()
 
     def delete_document_type(self, document_type_id: str) -> bool:
         path = self._doc_type_path(document_type_id)
@@ -65,46 +168,99 @@ class MetadataStore:
         return False
 
     def create_job(
-        self,
-        document_type_id: str,
-        form_data: dict[str, Any],
-        metadata: dict[str, Any] | None = None,
-    ) -> str:
-        job_id = str(uuid4())
-        job = JobStatusResponse(
-            job_id=job_id,
-            status=WorkflowStatus.INITIALIZED,
-            document_type_id=document_type_id,
-            form_data=form_data,
-            created_at=_utcnow(),
-            updated_at=_utcnow(),
-        )
-        if metadata:
-            job.validation_report = {"request_metadata": metadata}
-        self._save_job(job)
-        return job_id
+    self,
+    document_type_id: str,
+    form_data: dict[str, Any],
+    metadata: dict[str, Any] | None = None,
+) -> str:
+        db = SessionLocal()
+
+        try:
+            job_id = str(uuid4())
+
+            record = Job(
+                job_id=job_id,
+                document_type_id=document_type_id,
+                status=WorkflowStatus.INITIALIZED.value,
+                form_data=form_data,
+                validation_report={
+                    "request_metadata": metadata
+                } if metadata else {},
+                created_at=_utcnow(),
+                updated_at=_utcnow(),
+            )
+
+            db.add(record)
+            db.commit()
+
+            return job_id
+
+        finally:
+            db.close()
 
     def get_job(self, job_id: str) -> JobStatusResponse | None:
-        path = self._job_path(job_id)
-        if not path.exists():
-            return None
-        return JobStatusResponse.model_validate_json(path.read_text(encoding="utf-8"))
+        db = SessionLocal()
+
+        try:
+            record = (
+                db.query(Job)
+                .filter(Job.job_id == job_id)
+                .first()
+            )
+
+            if not record:
+                return None
+
+            return JobStatusResponse(
+                job_id=record.job_id,
+                status=record.status,
+                document_type_id=record.document_type_id,
+                form_data=record.form_data or {},
+                draft_text=record.draft_text,
+                validation_report=record.validation_report,
+                placeholders_filled=record.placeholders_filled or {},
+                placeholders_missing=record.placeholders_missing or [],
+                reviewer_notes=record.reviewer_notes,
+                routing=record.routing,
+                mandatory_dependencies=record.mandatory_dependencies,
+                workspace=record.workspace,
+                created_at=record.created_at,
+                updated_at=record.updated_at,
+                error=record.error,
+            )
+
+        finally:
+            db.close()
 
     def update_job(self, job_id: str, **updates: Any) -> JobStatusResponse:
-        job = self.get_job(job_id)
-        if not job:
-            raise ValueError(f"Job not found: {job_id}")
-        data = job.model_dump()
-        data.update(updates)
-        data["updated_at"] = _utcnow()
-        updated = JobStatusResponse.model_validate(data)
-        self._save_job(updated)
-        return updated
 
-    def _save_job(self, job: JobStatusResponse) -> None:
-        path = self._job_path(job.job_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+        db = SessionLocal()
+
+        try:
+            record = (
+                db.query(Job)
+                .filter(Job.job_id == job_id)
+                .first()
+            )
+
+            if not record:
+                raise ValueError(f"Job not found: {job_id}")
+
+            for key, value in updates.items():
+                if hasattr(record, key):
+                    setattr(record, key, value)
+
+            record.updated_at = _utcnow()
+
+            db.commit()
+            db.refresh(record)
+
+            return self.get_job(job_id)
+
+        finally:
+            db.close()
+
+
 
     def merge_placeholders(
         self,

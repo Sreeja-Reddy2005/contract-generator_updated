@@ -290,6 +290,10 @@ def test_requirement_resolution_patches_template_values_without_user_clause_text
     assert evidence["resolution_type"] == "template"
     assert evidence["action"] == "patched"
     assert evidence["source_clause"] == "Electricity bill shall be paid by the 20th of every month."
+    assert evidence["decision"] == "PATCH_EXISTING_CLAUSE"
+    assert evidence["patch_validation"]["old_value"] == "20th"
+    assert evidence["patch_validation"]["new_value"] == "5th"
+    assert evidence["patch_validation"]["patch_applied"] is True
     assert "Electricity bill shall be paid by the 5th of every month." in draft
     assert "User Requirement" not in draft
 
@@ -351,7 +355,9 @@ def test_policy_resolution_selects_only_highest_scoring_approved_clause():
     evidence = report["requirements"][0]
     assert evidence["resolution_type"] == "policy"
     assert evidence["action"] == "inserted"
+    assert evidence["decision"] == "INSERT_POLICY_CLAUSE"
     assert evidence["selected_clause"] == "Confidential information shall not be disclosed."
+    assert set(evidence) >= {"semantic_score", "keyword_score", "combined_score"}
     assert evidence["similarity_score"] >= 0.08
     assert "Confidential information shall not be disclosed." in draft
     assert "Customer information shall remain confidential." not in draft
@@ -361,6 +367,50 @@ def test_policy_resolution_selects_only_highest_scoring_approved_clause():
     assert "Employee shall use confidential information only for business purposes." in rejected_text
     assert all(item["rejection_reason"] for item in evidence["rejected_candidates"])
     assert draft.count("Confidential information shall not be disclosed.") == 1
+
+
+def test_absence_statements_are_not_extracted_as_requirements():
+    template_clause = _clause(
+        "c1",
+        "1. GENERAL",
+        "The parties shall cooperate in good faith.",
+        document_type_id="rental-agreement",
+    )
+
+    draft, report = resolve_requirements(
+        template_clauses=[template_clause],
+        policy_clauses=[],
+        form_data={},
+        collected_requirements={},
+        requirements_text="No specific pet policy mentioned. Electricity bill shall be paid by the 10th of every month.",
+    )
+
+    assert report["total_requirements"] == 1
+    assert report["requirements"][0]["requirement"] == "Electricity bill shall be paid by the 10th of every month"
+    assert "No specific pet policy mentioned" not in draft
+
+
+def test_unmatched_requirement_goes_to_human_review_without_raw_insert():
+    template_clause = _clause(
+        "c1",
+        "1. GENERAL",
+        "The parties shall cooperate in good faith.",
+        document_type_id="employee-agreement",
+    )
+
+    draft, report = resolve_requirements(
+        template_clauses=[template_clause],
+        policy_clauses=[],
+        form_data={},
+        collected_requirements={},
+        requirements_text="Employee shall receive free lunch coupons every Friday.",
+    )
+
+    evidence = report["requirements"][0]
+    assert evidence["decision"] == "HUMAN_REVIEW"
+    assert evidence["review_reason"]
+    assert evidence in report["human_review_entries"]
+    assert "free lunch coupons" not in draft.lower()
 
 
 def test_employee_requirements_resolve_from_policy_and_unmatched_go_to_human_review():

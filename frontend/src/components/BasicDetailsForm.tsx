@@ -13,6 +13,7 @@ interface CatalogOption {
   label: string;
 }
 
+
 interface Props {
   value: BasicDetails;
   categories: CatalogOption[];

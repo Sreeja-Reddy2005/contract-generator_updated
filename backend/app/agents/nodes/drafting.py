@@ -1,6 +1,9 @@
 """Drafter Agent — intelligent selection, sequencing, and grounded assembly."""
 
 import json
+from uuid import uuid4
+from app.db.database import SessionLocal
+from app.db.models import HumanReviewQueue
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -92,6 +95,10 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
             logger.warning("drafter_llm_fallback", job_id=job_id, error=str(exc))
 
     associated_policy_clauses = load_associated_policy_clauses(state.get("document_type_id", ""))
+    print(
+        "POLICY CLAUSE COUNT =",
+        len(associated_policy_clauses)
+    )
     requirement_resolution = {
         "requirements": [],
         "total": 0,
@@ -101,14 +108,30 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
         "human_review_entries": [],
         "associated_policy_count": len(associated_policy_clauses),
     }
+    human_review_items = []
     if requirements_text.strip() or collected_requirements.get("structured_hints"):
-        draft_text, requirement_resolution = resolve_requirements(
-            template_clauses=selected_clauses,
-            policy_clauses=associated_policy_clauses,
-            form_data=form_data,
-            collected_requirements=collected_requirements,
-            requirements_text=requirements_text,
+        draft_text, report = resolve_requirements(
+        job_id=job_id,
+        template_clauses=selected_clauses,
+        policy_clauses=associated_policy_clauses,
+        form_data=form_data,
+        collected_requirements=collected_requirements,
+        requirements_text=requirements_text,
+    )
+        requirement_resolution = report
+        human_review_items = (
+            requirement_resolution.get(
+                "human_review_entries",
+                []
+            )
         )
+        print("HUMAN REVIEW ITEMS =", human_review_items)
+        if human_review_items:
+            logger.info(
+                "human_review_needed",
+                count=len(human_review_items)
+            )
+
         coverage = requirement_resolution.get("coverage_validation", {})
         if coverage and not coverage.get("passed", False):
             store = get_metadata_store()
@@ -119,6 +142,7 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
                 validation_report={"requirement_coverage": coverage},
                 error="Requirement coverage validation failed",
             )
+
             return {
                 **state,
                 "status": WorkflowStatus.FAILED,
@@ -127,6 +151,7 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
                 "assembly_report": {"requirement_resolution": requirement_resolution},
                 "error": "Requirement coverage validation failed",
             }
+        
         _, filled_keys, missing = fill_placeholders(draft_text, form_data)
         filled = {k: str(form_data.get(k, "")) for k in filled_keys if k in form_data}
     else:
@@ -160,10 +185,40 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
         placeholders_filled=filled,
         placeholders_missing=missing,
     )
+    for item in requirement_resolution.get("requirements", []):
+        assert item.get("decision") in [
 
+            "PATCH_EXISTING_CLAUSE",
+            "INSERT_POLICY_CLAUSE",
+            "ALREADY_SATISFIED",
+            "HUMAN_REVIEW",
+            "CONTRADICTION_REVIEW",
+        ]
+
+    # Validate inserted policy clauses came from policy KB
+    valid_policy_ids = {
+        clause.clause_id
+        for clause in associated_policy_clauses
+    }
+
+    for item in requirement_resolution.get("requirements", []):
+        if item.get("decision") == "INSERT_POLICY_CLAUSE":
+
+            policy_id = item.get("policy_clause_id")
+
+            if policy_id and policy_id not in valid_policy_ids:
+                raise Exception(
+                    f"Unauthorized policy clause inserted: {policy_id}"
+                )
+            
+    print(
+        "RETURNING HUMAN REVIEW ITEMS =",
+        len(human_review_items)
+    )
     return {
-        **state,
-        "status": WorkflowStatus.DRAFTED,
+        **state,"status": WorkflowStatus.DRAFTED,
+        "unmatched_requirements": human_review_items,
+        "human_review_items": human_review_items,
         "retrieved_clauses": selected_clauses,
         "draft_text": draft_text,
         "placeholders_filled": filled,
@@ -175,7 +230,7 @@ def drafting_node(state: ContractWorkflowState) -> ContractWorkflowState:
         "requirement_resolution": requirement_resolution,
         "metadata": {**doc_metadata, "assembly_report": assembly_report},
         "error": None,
-    }
+        }
 
 
 @retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1, min=1, max=6))

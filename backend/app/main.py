@@ -11,6 +11,11 @@ from app.core.config import get_settings
 from app.core.logging_config import get_logger, setup_logging
 from app.core.monitoring import REQUEST_COUNT
 from app.services.sample_loader import seed_sample_templates
+from app.api.routes.auth import router as auth_router
+from app.api.routes import admin
+
+from app.db.database import engine
+from app.db.models import Base
 
 settings = get_settings()
 setup_logging(settings.debug)
@@ -20,11 +25,16 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.ensure_directories()
-    logger.info("application_starting", version=settings.app_version)
-    seed_sample_templates()
-    yield
-    logger.info("application_shutdown")
 
+    Base.metadata.create_all(bind=engine)
+
+    logger.info("application_starting", version=settings.app_version)
+
+    seed_sample_templates()
+
+    yield
+
+    logger.info("application_shutdown")
 
 app = FastAPI(
     title=settings.app_name,
@@ -66,6 +76,8 @@ app.include_router(documents.router, prefix=api_prefix)
 app.include_router(ingestion.router, prefix=api_prefix)
 app.include_router(catalog.router, prefix=api_prefix)
 app.include_router(contracts.router, prefix=api_prefix)
+app.include_router(auth_router)
+app.include_router(admin.router)
 
 
 @app.get("/")

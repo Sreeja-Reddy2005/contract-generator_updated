@@ -7,6 +7,11 @@ from app.services.export_service import get_export_service
 from app.services.final_generation_validator import validate_final_generation
 from app.services.metadata_store import get_metadata_store
 
+
+from uuid import uuid4
+from app.db.database import SessionLocal
+from app.db.models import GeneratedContract
+
 logger = get_logger(__name__)
 
 
@@ -50,6 +55,26 @@ def export_node(state: ContractWorkflowState) -> ContractWorkflowState:
 
     export_service = get_export_service()
     path, filename = export_service.export(draft, job_id, fmt, branding)
+    db = SessionLocal()
+
+    try:
+        print("EXPORT STATE DOCUMENT TYPE =", state.get("document_type_id"))
+        print("EXPORT JOB ID =", job_id)
+        contract = GeneratedContract(
+            id=str(uuid4()),
+            job_id=job_id,
+            document_type_id=job.document_type_id if job else None,
+            draft_text=draft,
+            approved_text=draft,
+            export_file=filename,
+            status="exported",
+        )
+
+        db.add(contract)
+        db.commit()
+
+    finally:
+        db.close()
 
     store.update_job(job_id, status=WorkflowStatus.EXPORTED)
 

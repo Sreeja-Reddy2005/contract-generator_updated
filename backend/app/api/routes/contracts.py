@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from app.agents.graph import resume_after_review, run_generation_pipeline
 from app.api.deps import get_current_user
 from app.core.logging_config import get_logger
+from app.agents.nodes.review import apply_requirement_review
 from app.core.monitoring import GENERATION_COUNT, GENERATION_LATENCY
 from app.models.schemas import (
     ExportRequest,
@@ -17,6 +18,7 @@ from app.models.schemas import (
     GenerateContractResponse,
     JobStatusResponse,
     ReviewDecisionRequest,
+    RequirementReviewRequest,
     ReviewDecisionResponse,
     WorkflowStatus,
 )
@@ -91,6 +93,9 @@ async def generate_contract(
         form_data["basic_details"] = request.basic_details.model_dump(exclude_none=True)
         if request.basic_details.jurisdiction and "governing_law_state" not in form_data:
             form_data["governing_law_state"] = request.basic_details.jurisdiction
+    requirements_text = (request.requirements_text or request.requirements or "").strip()
+    if requirements_text and "requirements_text" not in form_data:
+        form_data["requirements_text"] = requirements_text
 
     missing_required = _missing_required_placeholders(doc, form_data)
     if missing_required:
@@ -115,7 +120,7 @@ async def generate_contract(
             document_type_id=document_type_id,
             form_data=form_data,
             retrieval_query=request.retrieval_query,
-            requirements_text=request.requirements_text,
+            requirements_text=requirements_text,
             basic_details=request.basic_details.model_dump(exclude_none=True) if request.basic_details else {},
             metadata={
                 **request.metadata,
@@ -134,12 +139,17 @@ async def generate_contract(
         unresolved = detect_placeholders(result.get("draft_text") or "")
         status = result.get("status", WorkflowStatus.PENDING_REVIEW)
         requires_review = status == WorkflowStatus.PENDING_REVIEW
+        draft_text = (
+            None
+            if requires_review
+            else result.get("draft_text")
+        )
 
         return GenerateContractResponse(
             job_id=job_id,
             status=status,
             document_type_id=document_type_id,
-            draft_text=result.get("draft_text"),
+            draft_text=draft_text,
             retrieved_clauses=result.get("retrieved_clauses", []),
             drafting_plan=result.get("drafting_plan"),
             assembly_report=result.get("assembly_report"),
@@ -193,25 +203,19 @@ async def submit_review(
     if job.status not in (WorkflowStatus.PENDING_REVIEW, WorkflowStatus.VALIDATED):
         raise HTTPException(status_code=400, detail=f"Job not in reviewable state: {job.status}")
 
+
     try:
         result = await resume_after_review(
-            job_id=request.job_id,
-            approved=request.approved,
-            edited_text=request.edited_text,
-            notes=request.reviewer_notes,
-        )
-        record_review_feedback(
-            job_id=request.job_id,
-            approved=request.approved,
-            edited_text=request.edited_text,
-            notes=request.reviewer_notes,
-        )
+        job_id=request.job_id,
+        approved=request.approved,
+        edited_text=request.edited_text,
+        notes=request.reviewer_notes,
+    )
         status = result.get("status", WorkflowStatus.REJECTED)
         downloads: list[dict[str, str]] = []
         validation_report = result.get("validation_report")
-        if request.approved:
+        if request.approved :
             from app.agents.nodes.export_node import export_node
-
             export_results = []
             for fmt in ("docx", "pdf"):
                 export_state = {
@@ -255,13 +259,34 @@ async def submit_review(
         return ReviewDecisionResponse(
             job_id=request.job_id,
             status=status,
-            message="Approved and ready for export" if request.approved else "Rejected",
+            message=(
+                "Approved and ready for export"
+                if request.approved
+                else "Rejected"
+            ),
             downloads=downloads,
             validation_report=validation_report,
         )
     except Exception as exc:
         logger.error("review_failed", job_id=request.job_id, error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/review-requirement")
+async def review_requirement(
+    request: RequirementReviewRequest,
+    _user: dict = Depends(get_current_user),
+):
+    apply_requirement_review(
+        job_id=request.job_id,
+        decision=request.decision,
+        requirement_text=request.requirement_text or "",
+        edited_clause=request.edited_clause,
+    )
+
+    return {
+        "message": "Requirement review processed"
+    }
 
 
 @router.post("/export", response_model=ExportResponse)
@@ -325,3 +350,22 @@ async def download_export(
         media = "application/pdf"
 
     return FileResponse(latest, media_type=media, filename=latest.name)
+
+from app.services.metadata_store import get_metadata_store
+from fastapi import HTTPException
+
+
+@router.get("/jobs/{job_id}")
+def get_job_status(job_id: str):
+
+    store = get_metadata_store()
+
+    job = store.get_job(job_id)
+
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail="Job not found"
+        )
+
+    return job

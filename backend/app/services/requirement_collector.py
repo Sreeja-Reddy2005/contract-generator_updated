@@ -12,7 +12,14 @@ from app.core.config import get_settings
 from app.core.logging_config import get_logger
 from app.services.clause_materializer import infer_semantic_label, sanitize_requirement_text
 from app.services.contract_catalog import get_contract_catalog, list_requirement_topics
+from app.services.embedding_provider import get_embedding_service
 from app.services.llm_provider import get_chat_model, has_llm_configured
+from app.services.semantic_taxonomy import (
+    all_topic_phrases,
+    detect_topics_keyword,
+    normalize_topic,
+    topic_boost_phrases,
+)
 
 logger = get_logger(__name__)
 
@@ -21,6 +28,8 @@ COLLECTOR_SYSTEM = """You are a legal requirements analyst. Extract business req
 RULES:
 - Do NOT write legal clauses or contract language.
 - Only extract requirements, topics, and structured hints for clause retrieval.
+- Extract only obligations explicitly stated by the user.
+- Do NOT create requirements from missing/absent facts.
 - Map requirements to topic tags from the provided catalog when possible.
 - Identify payment dates, percentages, responsibilities as structured hints only.
 
@@ -35,25 +44,77 @@ Return JSON:
   "retrieval_boost_phrases": ["electricity payment 5th month", "tax increase 5 percent"]
 }"""
 
+def _cosine(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = sum(a * a for a in left) ** 0.5
+    right_norm = sum(b * b for b in right) ** 0.5
+    if left_norm == 0 or right_norm == 0:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+def _topic_phrase_map() -> dict[str, list[str]]:
+    phrases: dict[str, list[str]] = all_topic_phrases()
+    for topic in list_requirement_topics():
+        topic_id = normalize_topic(str(topic.get("id") or ""))
+        if not topic_id:
+            continue
+        phrases.setdefault(topic_id, [])
+        phrases[topic_id].append(str(topic.get("label") or topic_id))
+        phrases[topic_id].extend(str(kw) for kw in topic.get("keywords", []))
+    return phrases
+
+
+def _semantic_topics(text: str, threshold: float = 0.72) -> list[str]:
+    """Map related wording to known topics when direct keyword matching misses."""
+    if not text.strip():
+        return []
+    try:
+        embedder = get_embedding_service()
+        text_embedding = embedder.embed_query(text)
+        found: list[str] = []
+        for topic_id, phrases in _topic_phrase_map().items():
+            topic_text = " ".join(dict.fromkeys(phrases))
+            score = _cosine(text_embedding, embedder.embed_query(topic_text))
+            if score >= threshold:
+                found.append(topic_id)
+                logger.info(
+                    "requirement_topic_semantic_match",
+                    text=text,
+                    topic=topic_id,
+                    score=round(float(score), 4),
+                    threshold=threshold,
+                )
+        return found
+    except Exception as exc:
+        logger.warning("requirement_topic_semantic_match_failed", error=str(exc))
+        return []
+
+
+def _topic_boost_phrases(topics: list[str]) -> list[str]:
+    return topic_boost_phrases([normalize_topic(topic) for topic in topics])
+
 
 def _keyword_topics(text: str) -> list[str]:
-    catalog = list_requirement_topics()
-    found: list[str] = []
+    found: list[str] = detect_topics_keyword(text)
     lower = text.lower()
-    for topic in catalog:
-        tid = topic.get("id", "")
-        for kw in topic.get("keywords", []):
+    for tid, phrases in _topic_phrase_map().items():
+        for kw in phrases:
             if kw.lower() in lower:
                 found.append(tid)
                 break
-    return sorted(set(found))
+    if found:
+        return sorted(set(found))
+    return sorted(set(_semantic_topics(text)))
 
 
 def _requirement_fragments(text: str) -> list[str]:
     normalized = re.sub(r"\s+", " ", text).strip()
     if not normalized:
         return []
-    fragments = re.split(r"(?:\.|;|\n)+|\s+\band\b\s+", normalized, flags=re.I)
+    fragments = re.split(r"(?:\.|;|\n)+", normalized, flags=re.I)
     cleaned: list[str] = []
     for fragment in fragments:
         fragment = re.sub(r"^\s*\d+\.\s*", "", fragment)
@@ -70,24 +131,41 @@ def _requirement_fragments(text: str) -> list[str]:
             flags=re.I,
         )
         fragment = fragment.strip(" ,.;\"'")
-        if len(fragment) >= 4:
+        if len(fragment) >= 4 and not _is_absence_statement(fragment):
             cleaned.append(fragment)
     return cleaned
+
+
+def _is_absence_statement(fragment: str) -> bool:
+    lowered = fragment.lower().strip()
+    absence_patterns = (
+        r"^no\s+specific\b",
+        r"^not\s+specified\b",
+        r"^none\s+(?:specified|provided|mentioned)\b",
+        r"\bnot\s+mentioned\b",
+        r"\bno\s+(?:requirement|requirements|policy|schedule|details?)\s+(?:mentioned|specified|provided)\b",
+        r"\bmissing\b",
+        r"\babsent\b",
+    )
+    return any(re.search(pattern, lowered) for pattern in absence_patterns)
 
 
 def _topic_for_fragment(fragment: str) -> str | None:
     lower = fragment.lower()
     best_topic: str | None = None
     best_hits = 0
-    for topic in list_requirement_topics():
+    for topic_id, phrases in _topic_phrase_map().items():
         hits = 0
-        for kw in topic.get("keywords", []):
+        for kw in phrases:
             if kw.lower() in lower:
                 hits += 1
         if hits > best_hits:
             best_hits = hits
-            best_topic = str(topic.get("id") or "")
-    return best_topic if best_hits else None
+            best_topic = topic_id
+    if best_hits:
+        return best_topic
+    semantic = _semantic_topics(fragment, threshold=0.74)
+    return semantic[0] if semantic else None
 
 
 def _extract_payment_hints(text: str) -> list[dict[str, str]]:
@@ -131,14 +209,14 @@ def collect_requirements(
 
     topics = _keyword_topics(text)
     hints = _extract_payment_hints(text)
-    boost = [text]
+    boost = [text, *_topic_boost_phrases(topics)]
 
     for h in hints:
         boost.append(h["detail"])
 
     result: dict[str, Any] = {
         "summary": text[:200],
-        "topics": topics,
+        "topics": sorted(set(normalize_topic(topic) for topic in topics)),
         "structured_hints": hints,
         "retrieval_boost_phrases": boost,
         "collection_method": "rules",
@@ -150,8 +228,10 @@ def collect_requirements(
         try:
             llm_result = _llm_collect(text, basic_details, settings)
             if llm_result:
-                result["topics"] = sorted(set(topics) | set(llm_result.get("topics", [])))
-                result["structured_hints"] = llm_result.get("structured_hints", hints)
+                result["topics"] = sorted(
+                    set(normalize_topic(topic) for topic in topics)
+                    | set(normalize_topic(topic) for topic in llm_result.get("topics", []))
+                )
                 result["retrieval_boost_phrases"] = list(
                     dict.fromkeys(boost + llm_result.get("retrieval_boost_phrases", []))
                 )

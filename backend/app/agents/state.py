@@ -41,3 +41,8 @@ class ContractWorkflowState(TypedDict, total=False):
     retrieval_report: dict[str, Any]
     kb_context: dict[str, Any]
     special_conditions: dict[str, Any]
+    unmatched_requirements: list[dict[str, Any]]
+
+    review_decisions: list[dict[str, Any]]
+
+    custom_clauses: list[str]

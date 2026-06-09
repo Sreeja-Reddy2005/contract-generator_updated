@@ -30,8 +30,31 @@ def _route_after_review(state: ContractWorkflowState) -> str:
 
 
 def _route_after_validation(state: ContractWorkflowState) -> str:
+    print(
+        "HUMAN REVIEW ITEMS:",
+        state.get("human_review_items")
+    )
+
     if state.get("status") == WorkflowStatus.FAILED_VALIDATION:
         return "failed_validation"
+
+    human_review_items = state.get(
+        "human_review_items",
+        []
+    )
+    print(
+    "STATUS =",
+    state.get("status")
+    )
+
+    print(
+        "HUMAN REVIEW ITEMS COUNT =",
+        len(state.get("human_review_items", []))
+    )
+
+    if not human_review_items:
+        return "approved"
+
     return "review"
 
 
@@ -55,6 +78,7 @@ def build_contract_graph():
         "validate",
         _route_after_validation,
         {
+            "approved": "export",
             "review": "review",
             "failed_validation": END,
         },

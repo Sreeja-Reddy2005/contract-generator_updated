@@ -56,8 +56,18 @@ class VectorStoreService:
                     saved_dim=saved_dim,
                     current_dim=self._index_dim,
                 )
-                self._index = faiss.IndexFlatIP(self._index_dim)
-                self._clause_records = []
+
+                with open(meta_path, "rb") as f:
+                    self._clause_records = pickle.load(f)
+
+                self._rebuild_index()
+                self._persist()
+
+                logger.info(
+                    "vector_store_rebuilt",
+                    clause_count=len(self._clause_records),
+                    dimensions=self._index_dim,
+                )
             else:
                 self._index = faiss.read_index(str(index_path))
                 with open(meta_path, "rb") as f:
@@ -65,8 +75,22 @@ class VectorStoreService:
                 logger.info("vector_store_loaded", clause_count=len(self._clause_records))
         else:
             self._index = faiss.IndexFlatIP(self._index_dim)
-            self._clause_records = []
-            logger.info("vector_store_initialized", dimensions=self._index_dim)
+
+            if meta_path.exists():
+                with open(meta_path, "rb") as f:
+                    self._clause_records = pickle.load(f)
+
+                self._rebuild_index()
+                self._persist()
+
+                logger.info(
+                    "vector_store_rebuilt_from_metadata",
+                    clause_count=len(self._clause_records),
+                    dimensions=self._index_dim,
+                )
+            else:
+                self._clause_records = []
+                logger.info("vector_store_initialized", dimensions=self._index_dim)
 
     def _persist(self) -> None:
         if self._index is not None:

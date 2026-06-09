@@ -11,6 +11,7 @@ from uuid import uuid5, NAMESPACE_URL
 
 from app.models.schemas import ClauseRecord
 from app.core.config import get_settings
+from app.core.logging_config import get_logger
 from app.services.document_parser import extract_text_from_file
 from app.services.document_graph_utils import (
     infer_legal_role,
@@ -22,6 +23,8 @@ from app.services.document_graph_utils import (
 )
 from app.services.embedding_provider import get_embedding_service
 from app.services.metadata_store import get_metadata_store
+
+logger = get_logger(__name__)
 
 STOPWORDS = {
     "the", "and", "or", "of", "to", "be", "is", "are", "shall", "will", "by",
@@ -41,6 +44,8 @@ LEGAL_ROLE_HINTS = {
     "execution": {"signature", "witness", "executed", "signatory"},
     "schedule": {"schedule", "annexure", "exhibit", "appendix"},
 }
+
+MIN_TOPIC_MATCH_COUNT = 2
 
 POLICY_TOPIC_KEYWORDS = {
     "utilities": {"utility", "utilities", "electricity", "water", "gas", "meter", "energy"},
@@ -260,7 +265,10 @@ def infer_policy_topic(text: str, metadata: dict[str, Any] | None = None) -> str
     if re.search(r"\bpet(?:s|[-\s]?related)?\b|\banimal(?:s)?\b", haystack, re.I):
         return "pets"
     tokens = set(tokenize_legal_text(haystack))
+    
     for topic in (
+
+
         "pets",
         "utilities",
         "alterations",
@@ -270,14 +278,19 @@ def infer_policy_topic(text: str, metadata: dict[str, Any] | None = None) -> str
         "confidentiality",
         "security",
     ):
-        if tokens & POLICY_TOPIC_KEYWORDS[topic]:
+        matches = len(tokens & POLICY_TOPIC_KEYWORDS[topic])
+
+        if matches >= MIN_TOPIC_MATCH_COUNT:
             return topic
     scores = {
-        topic: len(tokens & keywords)
-        for topic, keywords in POLICY_TOPIC_KEYWORDS.items()
+    topic: len(tokens & keywords)
+    for topic, keywords in POLICY_TOPIC_KEYWORDS.items()
     }
+
+
     best_topic, best_score = max(scores.items(), key=lambda item: item[1])
-    return best_topic if best_score > 0 else "general"
+
+    return best_topic if best_score >= MIN_TOPIC_MATCH_COUNT else "general"
 
 
 def infer_clause_effect(text: str) -> str:
@@ -693,11 +706,11 @@ def semantic_match_existing_clause(
         specific_overlap = len((requirement_tokens & clause_tokens) - common_legal_terms)
         lexical_score = len(requirement_tokens & clause_tokens) / max(len(requirement_tokens), 1)
         score = max(cosine_score, (cosine_score * 0.65) + (lexical_score * 0.35))
-        if overlap_count >= 4 and lexical_score >= 0.25:
+        if overlap_count >= 6 and lexical_score >= 0.40:
             score = max(score, min(0.94, 0.78 + (overlap_count - 4) * 0.03))
-        if specific_overlap >= 2 and overlap_count >= 3:
+        if specific_overlap >= 4 and overlap_count >= 5:
             score = max(score, min(0.9, 0.78 + (specific_overlap - 2) * 0.04))
-        score = min(0.99, score + min(specific_overlap * 0.04, 0.16))
+        score = min(0.99, score + min(specific_overlap * 0.02, 0.08))
         scored.append((score, profile))
         if score > best_score:
             best_score = score
@@ -713,7 +726,19 @@ def semantic_match_existing_clause(
         best_score = policy_score
         best_profile = policy_profile
 
-    if not best_profile or best_score < threshold:
+    accepted = bool(best_profile and best_score >= threshold)
+    logger.info(
+        "requirement_match",
+        requirement=user_requirement,
+        clause_id=best_profile.get("clause_id") if best_profile else None,
+        clause_title=best_profile.get("section_title") if best_profile else None,
+        source_document=best_profile.get("source_document") if best_profile else None,
+        score=round(float(best_score), 4),
+        threshold=threshold,
+        accepted=accepted,
+    )
+
+    if not accepted:
         return None
 
     matched_clause = next(
